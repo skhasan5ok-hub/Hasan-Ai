@@ -1,0 +1,76 @@
+name: MAYA AI Android Build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract ZIP and find project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/_extracted"
+          while IFS= read -r z; do
+            echo "Extracting: $z"
+            unzip -q -o "$z" -d "$GITHUB_WORKSPACE/_extracted"
+          done < <(find . -maxdepth 2 -type f -iname "*.zip" -not -path './.git/*' -not -path '*/build/*' -not -path './_extracted/*')
+
+          SETTINGS=$(find . -type f -name 'settings.gradle*' -not -path '*/git/*' -not -path '*/build/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$SETTINGS" ]; then echo "::error::ZIP এ project পাওয়া যায়নি"; exit 1; fi
+          PROJECT_DIR=$(cd "$(dirname "$SETTINGS")" && pwd)
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          chmod +x "$PROJECT_DIR/gradlew"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK licenses
+        shell: bash
+        run: |
+          set -eo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sudo mkdir -p "$SDK/licenses"
+          sudo chown -R "$(id -u):$(id -g)" "$SDK"
+          printf "\n24333f8a63b6825ea9c5514f3c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187497451aebf01fb78afdfcb131a6481e\nne9acab5b5fbb560a72cfaecce8946896ff6aab9d\nn84831b9409646a918e30573bab4c9c91346d8abd\nn6101085b94cd77f0b54ff8640695709ebe79c4d6\nn859f317696f67ef3d3f730a50a5560e7834b43903\n" > "$SDK/licenses/android-sdk-license"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > "$PROJECT_DIR/local.properties"
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          ./gradlew --no-daemon --stacktrace --console=plain assembleDebug 2>&1 | tee build.log
+
+      - name: Error summary (only on failure)
+        if: failure()
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          {
+            echo '## Build error summary'
+            echo '```'
+            grep -E '.*e: ' build.log | head -30 || true
+            grep -A12 'What went wrong' build.log | head -40 || true
+            grep -iE 'OutOfMemory|Metaspace|Daemon disappeared|Could not resolve' build.log | head -15 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MAYA-AI-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
